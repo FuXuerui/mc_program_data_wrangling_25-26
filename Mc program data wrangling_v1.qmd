@@ -1,0 +1,995 @@
+---
+title: "Mc program data wrangling_V1"
+format: html
+editor: visual
+---
+
+## Importing package
+
+```{r}
+library(tidyverse)
+library(readxl)
+library(janitor)
+library(stringr)
+library(purrr)
+library(stringdist)
+```
+
+## Importing dataset
+
+```{r}
+treatment <- read_excel("RandomAssignment_FullSample.xlsx")
+Teacher_Course_s2 <- read_csv("teacher_course.csv")
+MSID <- read_csv("Msid.csv")
+Staff_s2 <- read_csv("staff.csv")
+county_suffixes <- read.csv("C:/Users/Xurui/Desktop/data_review/FL_county_email_suffixes(FL_county_email_suffixes).csv")
+```
+
+```{r}
+treatment <- read_excel("RandomAssignment_FullSample.xlsx", sheet = "Randomly Assigned")
+
+
+names(treatment)
+
+```
+
+```{r}
+treatment <- treatment %>% 
+  rename(District = `County/District/ELC`,
+        teacher_id = Teacher_ID,
+    first_name = FirstName,
+    last_name = `LastName Blue font confirmed survey`,
+    work_email = Work_Email,
+    work_email_survey = Work_Email_Survey,
+    workplace_application = Workplace_Name_Application,
+    workplace_survey = Workplace_Name_Survey,
+    teacher_phone = Teacher_MobilePhone,
+    condition = Condition,
+    grade = Grade,
+    study_section = Study_Section )
+
+```
+
+```{r}
+treatment <- treatment %>%
+  select(-`...7`)
+```
+
+## functions for QC and naming new variables without confusion
+
+```{r}
+# =========================
+# 2) Naming convention helpers
+#    - add suffix to incoming cols from right table
+# =========================
+add_suffix_except <- function(df, suffix, keep = character()) {
+  # Suffix all columns except keep to avoid confusing variable names after a join.
+  rename_with(df, ~ ifelse(.x %in% keep, .x, paste0(.x, suffix)))
+}
+
+# =========================
+# 3) Standard QC print after each step After each merge step, prints how many rows have district ID, school ID, and both.Provides an audit trail of merge success rates and lets reviewers see improvements step-by-step.
+# =========================
+qc_match <- function(df, step_name,
+                     dist_col = "district_id_final",
+                     sch_col  = "school_id_final") {
+  # 每一步合并后，输出覆盖情况（你要求的“成功多少”）
+  #After each step of merging, output the coverage situation (the "how much success" )
+  cat("\n=========================\n")
+  cat("QC -", step_name, "\n")
+  cat("=========================\n")
+  
+  n_total <- nrow(df)
+  n_dist  <- sum(!is.na(df[[dist_col]]))
+  n_sch   <- sum(!is.na(df[[sch_col]]))
+  n_both  <- sum(!is.na(df[[dist_col]]) & !is.na(df[[sch_col]]))
+  
+  cat("Total rows:", n_total, "\n")
+  cat("Has district:", n_dist, " (", round(100*n_dist/n_total, 1), "%)\n", sep="")
+  cat("Has school:  ", n_sch,  " (", round(100*n_sch/n_total, 1), "%)\n", sep="")
+  cat("Has both:    ", n_both, " (", round(100*n_both/n_total, 1), "%)\n", sep="")
+}
+
+```
+
+```{r}
+
+# =========================
+# FIX: 统一修复字符编码 Unified repair character encoding（UTF-8），删除非法字节，避免 nchar/str_squish 崩溃
+# =========================
+fix_utf8 <- function(x) {
+  x <- as.character(x)
+  # enc2utf8 尝试转；iconv 再把非法字节替换掉（sub="" 表示直接丢弃）
+  x <- enc2utf8(x)
+  x <- iconv(x, from = "", to = "UTF-8", sub = "")
+  x
+}
+
+normalize_chr <- function(x) {
+  x %>%
+    fix_utf8() %>%
+    tolower() %>%
+    str_squish() %>%
+    na_if("")
+}
+
+normalize_name <- function(x) {
+  x %>%
+    fix_utf8() %>%
+    tolower() %>%
+    str_replace_all("&", " and ") %>%
+    str_replace_all("[[:punct:]]+", " ") %>%
+    str_squish() %>%
+    na_if("")
+}
+
+normalize_school_key <- function(x) {
+  x %>%
+    fix_utf8() %>%
+    tolower() %>%
+    str_replace_all("&"," and ") %>%
+    str_replace_all("\\bk[ -]?0?8\\b","k8") %>%
+    str_replace_all("\\bk[ -]?1?2\\b","k12") %>%
+    str_replace_all("\\bpre[ -]?k\\b","prek") %>%
+    str_replace_all("\\belementary school\\b","elementary") %>%
+    str_replace_all("\\bmiddle school\\b","middle") %>%
+    str_replace_all("\\bhigh school\\b","high") %>%
+    str_replace_all("\\bschool\\b","") %>%
+    str_replace_all("[[:punct:]]+"," ") %>%
+    str_squish() %>%
+    na_if("")
+}
+
+
+```
+
+```{r}
+treatment_new <- treatment %>%
+  mutate(across(c(work_email, work_email_survey), fix_utf8))
+```
+
+```{r}
+msid <- MSID %>%
+  clean_names() %>%                       # 统一列名为 snake_case
+  mutate(
+    district = as.integer(district),      # district id
+    school   = as.integer(school)         # school id
+  )
+```
+
+```{r}
+names(treatment_new)
+```
+
+```{r}
+names(msid)
+```
+
+merge
+
+```{r}
+
+# =========================
+# Step 1.2) Build keys
+#Adds a row_id to keep a 1-row-per-person anchor (prevents join “row explosion”).
+
+# Creates normalized district and school keys + email normalization on the treatment side.
+
+# Creates normalized district and school keys + IDs on the MSID side.
+#
+
+# =========================
+treat_keyed <- treatment_new %>%
+  mutate(
+    # row id: 用于后续保证一行对应一人，不会因为 join 爆炸
+    row_id = row_number(),
+
+    # treatment 侧：district / school 字符串标准化
+    district_name_norm = normalize_name(District),
+    workplace_best = coalesce(workplace_application,workplace_survey),
+    school_name_norm   = normalize_name(workplace_best),
+    school_key_norm    = normalize_school_key(workplace_best),
+
+    # email/key（后续你还会用到，所以先规范化）
+  email_norm = coalesce(work_email,work_email_survey ) |> normalize_chr()
+  )
+
+msid_keyed <- msid %>%
+  transmute(
+    district_id = district,
+    school_id   = school,
+    district_name_norm = normalize_name(district_name),
+    school_name_long_norm = normalize_name(school_name_long),
+    school_key_norm = normalize_school_key(school_name_long)
+  ) %>%
+  distinct()
+
+# =========================
+# Step 1.3) Make MSID map unique to avoid row explosion
+#   - district map: district_name_norm -> district_id (pick most frequent if ambiguous)
+#   - school map: (district_id, school_key_norm) -> school_id (pick best)
+#Collapses MSID to a unique mapping:district_name → district_id (district_id + school_key) → school_id。 therefore，Prevents one-to-many joins that would duplicate treatment rows.
+# =========================
+msid_district_map <- msid_keyed %>%
+  count(district_name_norm, district_id, name = "n") %>%
+  group_by(district_name_norm) %>%
+  slice_max(n, n = 1, with_ties = FALSE) %>%
+  ungroup() %>%
+  select(district_name_norm, district_id)
+
+msid_school_map <- msid_keyed %>%
+  group_by(district_id, school_key_norm) %>%
+  arrange(desc(nchar(school_name_long_norm)), school_id) %>%
+  slice(1) %>%
+  ungroup() %>%
+  select(district_id, school_key_norm, school_id)
+
+# 给右表字段加后缀，避免污染
+msid_district_map_s <- add_suffix_except(msid_district_map, "_msid", keep = "district_name_norm")
+msid_school_map_s   <- add_suffix_except(msid_school_map,   "_msid", keep = c("district_id", "school_key_norm"))
+
+```
+
+```{r}
+# =========================
+# Step 1.4) First exact join (district -> school)
+# Matches treatment rows to MSID using normalized district name,
+# then matches school within district using normalized school key.
+# =========================
+
+step1_join <- treat_keyed %>%
+  left_join(msid_district_map_s, by = "district_name_norm") %>%
+  mutate(
+    # 输出字段：district_id（不加 final）
+    district_id = district_id_msid
+  ) %>%
+  left_join(
+    msid_school_map_s,
+    by = c("district_id" = "district_id", "school_key_norm" = "school_key_norm")
+  ) %>%
+  mutate(
+    # 输出字段：school_id（不加 final）
+    school_id = school_id_msid
+  )
+```
+
+```{r}
+qc_join <- function(df, step_name, dist_col = "district_id", sch_col = "school_id") {
+  cat("\n=========================\n")
+  cat("QC -", step_name, "\n")
+  cat("=========================\n")
+
+  n_total <- nrow(df)
+  n_dist  <- sum(!is.na(df[[dist_col]]))
+  n_sch   <- sum(!is.na(df[[sch_col]]))
+  n_both  <- sum(!is.na(df[[dist_col]]) & !is.na(df[[sch_col]]))
+
+  cat("Total rows:", n_total, "\n")
+  cat("Has district:", n_dist, " (", round(100*n_dist/n_total, 1), "%)\n", sep="")
+  cat("Has school:  ", n_sch,  " (", round(100*n_sch/n_total, 1), "%)\n", sep="")
+  cat("Has both:    ", n_both, " (", round(100*n_both/n_total, 1), "%)\n", sep="")
+}
+
+qc_join(step1_join, "Step1 exact join (district + school)")
+
+```
+
+explore for fuzzy
+
+```{r}
+qc_by_section <- step1_join %>%
+  group_by(study_section) %>%
+  summarise(
+    n_total = n(),
+    n_has_district = sum(!is.na(district_id)),
+    pct_has_district = round(100 * n_has_district / n_total, 1),
+    n_has_school = sum(!is.na(school_id)),
+    pct_has_school = round(100 * n_has_school / n_total, 1),
+    n_has_both = sum(!is.na(district_id) & !is.na(school_id)),
+    pct_has_both = round(100 * n_has_both / n_total, 1),
+    .groups = "drop"
+  ) %>%
+  arrange(desc(pct_has_both))
+
+qc_by_section
+```
+
+```{r}
+elem_fail_reason <- step1_join %>%
+  filter(str_detect(tolower(study_section), "elementary")) %>%
+  mutate(
+    fail_type = case_when(
+      is.na(district_id) ~ "No district match",
+      !is.na(district_id) & is.na(school_id) ~ "District matched, school not",
+      TRUE ~ "Matched both"
+    )
+  ) %>%
+  count(fail_type) %>%
+  mutate(pct = round(100 * n / sum(n), 1))
+
+elem_fail_reason
+```
+
+```{r}
+elem_district_only <- step1_join %>%
+  filter(str_detect(tolower(study_section), "elementary")) %>%
+  filter(!is.na(district_id) & is.na(school_id))
+
+elem_district_only
+```
+
+```{r}
+to_fuzzy_elem <- step1_join %>%
+  filter(str_detect(tolower(study_section), "elementary")) %>%
+  filter(!is.na(district_id) & is.na(school_id)) %>%
+  select(row_id, district_id, school_key_norm) %>%
+  distinct()
+```
+
+```{r}
+library(fuzzyjoin)
+fuzzy_candidates <- fuzzyjoin::stringdist_left_join(
+  x = to_fuzzy_elem,
+  y = msid_school_map %>% select(district_id, school_key_norm, school_id),
+  by = c("district_id", "school_key_norm"),
+  method = "jw",
+  max_dist = 0.,
+  distance_col = "dist_jw"
+)
+```
+
+```{r}
+# 看看 unmatched 的行，x 侧 district_id 是否存在
+unmatched_rows <- fuzzy_candidates %>%
+  filter(is.na(school_id)) %>%   # 没匹配上
+  select(row_id, district_id.x, school_key_norm.x) %>%
+  distinct()
+
+head(unmatched_rows, 20)
+```
+
+```{r}
+class(to_fuzzy_elem$district_id)
+class(msid_school_map$district_id)
+
+# 统一成 integer（推荐）
+to_fuzzy_elem2 <- to_fuzzy_elem %>%
+  mutate(district_id = as.integer(district_id))
+
+msid_school_map2 <- msid_school_map %>%
+  mutate(district_id = as.integer(district_id))
+```
+
+```{r}
+
+
+fuzzy_candidates2 <- fuzzyjoin::stringdist_left_join(
+  x = to_fuzzy_elem2,
+  y = msid_school_map2 %>% select(district_id, school_key_norm, school_id),
+  by = c("district_id", "school_key_norm"),
+  method = "jw",
+  max_dist = 0.10,
+  distance_col = "dist_jw"
+)
+```
+
+```{r}
+inspect_school_match <- function(district_id_value, key_value, msid_map, top_n = 20) {
+  msid_map %>%
+    filter(district_id == district_id_value) %>%
+    mutate(dist = stringdist(key_value, school_key_norm, method = "jw")) %>%
+    arrange(dist) %>%
+    select(district_id, school_key_norm, school_id, dist) %>%
+    head(top_n)
+}
+```
+
+```{r}
+oak_one <- to_fuzzy_elem %>%
+  filter(school_key_norm == "oak creek charter") %>%
+  slice(1)
+
+oak_one
+```
+
+```{r}
+inspect_school_match(
+  district_id_value = oak_one$district_id,
+  key_value         = oak_one$school_key_norm,
+  msid_map          = msid_school_map2
+)
+```
+
+```{r}
+till_one <- to_fuzzy_elem %>%
+  filter(school_key_norm == "tillman elementary") %>%
+  slice(1)
+
+inspect_school_match(
+  district_id_value = till_one$district_id,
+  key_value         = till_one$school_key_norm,
+  msid_map          = msid_school_map2
+)
+```
+
+```{r}
+treatment_msid_clean <- step1_join %>%
+  mutate(
+    district_id_final = district_id,   # 最终交付字段
+    school_id_final   = school_id      # 最终交付字段
+  )
+```
+
+## Section2
+
+step 1 teacher's id
+
+functions
+
+```{r}
+# =========================
+# Step S1.0) Email normalize helper
+# =========================
+norm_email <- function(x) stringr::str_to_lower(stringr::str_trim(x))
+
+```
+
+```{r}
+norm_name <- function(x) {
+  x %>%
+    as.character() %>%
+    stringr::str_to_lower() %>%
+    stringr::str_replace_all("[[:punct:]]+", " ") %>%
+    stringr::str_squish() %>%
+    dplyr::na_if("")
+}
+
+norm_emp <- function(x) {
+  x %>%
+    as.character() %>%
+    stringr::str_to_upper() %>%
+    stringr::str_squish() %>%
+    dplyr::na_if("")
+}
+```
+
+```{r}
+# =========================
+# S1.1) Treatment base keys  (UPDATED)
+# 说明：
+# - userEmail_norm: 现在用 work_email_survey / work_email（优先 survey）
+# - work_email_norm: 同上（用于第二轮匹配）
+# - name + district/school: 用于第三轮匹配
+# =========================
+treat_base <- treatment_msid_clean %>%
+  mutate(
+    # 1) Primary email（第一轮匹配用）
+    work_email_norm = case_when(
+      "work_email" %in% names(.) ~ norm_email(work_email),
+      TRUE ~ NA_character_
+    ),
+
+    # 2) Survey email（第二轮匹配用）
+    work_email_survey_norm = case_when(
+      "work_email_survey" %in% names(.) ~ norm_email(work_email_survey),
+      TRUE ~ NA_character_
+    ),
+
+    # 3) 你如果还想保留一个“统一邮箱 key”（可选：先主邮箱、再 survey 兜底）
+    email_any_norm = coalesce(work_email_norm, work_email_survey_norm),
+
+    # 3) district/school 数字化（方便和 staff / 其他表对齐）
+    district_id_final_num = suppressWarnings(as.integer(district_id_final)),
+    school_id_final_num   = suppressWarnings(as.integer(school_id_final)),
+
+    # 4) 名字规范化（你现在列叫 first_name / last_name）
+    first_name_norm = case_when(
+      "first_name" %in% names(.) ~ norm_name(first_name),
+      TRUE ~ NA_character_
+    ),
+    last_name_norm  = case_when(
+      "last_name" %in% names(.) ~ norm_name(last_name),
+      TRUE ~ NA_character_
+    )
+
+ 
+  )
+```
+
+```{r}
+# =========================
+# S1.2) Staff keys
+# 说明：
+# - staff_email_norm 用于 email/work_email join
+# - staff_name keys 用于 district/school + first/last (+emp) join
+# - 右表字段统一加 _staff 后缀（保留 join keys 不加后缀）
+# =========================
+staff_base <- Staff_s2 %>%
+  mutate(
+    staff_email_norm = norm_email(EMAIL_ADDRESS),
+    district_service_num = suppressWarnings(as.integer(DISTRICT_SERVICE)),
+    school_service_num   = suppressWarnings(as.integer(SCHOOL_SERVICE)),
+    first_name_norm = norm_name(FIRST_NAME),
+    last_name_norm  = norm_name(LAST_NAME)
+  )
+
+# （推荐）只保留可能是老师的 staff 记录，减少第三轮误匹配
+# 如果你不想过滤，把这一段注释掉即可
+staff_base <- staff_base %>%
+  filter(!is.na(TEACHER_ID))  # 至少确保 TEACHER_ID 有值
+
+# 2.1 email join 用：一对一（同一个 email 可能对应多行 staff，取“最可能”的一行）
+staff_email_1to1 <- staff_base %>%
+  filter(!is.na(staff_email_norm), staff_email_norm != "") %>%
+  group_by(staff_email_norm) %>%
+  summarise(across(everything(), ~ dplyr::first(.x)), .groups = "drop") %>%
+  # suffix staff fields (keep key)
+  rename_with(~ paste0(.x, "_staff"), .cols = -staff_email_norm)
+
+# 2.2 name+district+school join 用：同一个组合也可能多行，仍然一对一化
+staff_name_1to1 <- staff_base %>%
+  filter(
+    !is.na(district_service_num), !is.na(school_service_num),
+    !is.na(first_name_norm), !is.na(last_name_norm)
+  ) %>%
+  group_by(district_service_num, school_service_num, first_name_norm, last_name_norm) %>%
+  summarise(across(everything(), ~ dplyr::first(.x)), .groups = "drop") %>%
+  rename_with(~ paste0(.x, "_staff"), .cols = -c(district_service_num, school_service_num, first_name_norm, last_name_norm))
+
+```
+
+```{r}
+stepS1_p1 <- treat_base %>%
+  left_join(
+    staff_email_1to1,
+    by = c("work_email_norm" = "staff_email_norm")
+  ) %>%
+  mutate(
+    staff_match_method = if_else(!is.na(TEACHER_ID_staff), "work_email", NA_character_)
+  )
+
+
+
+
+```
+
+```{r}
+qc_staff_p1_overall <- stepS1_p1 %>%
+  summarise(
+    n_total = n(),
+    n_matched_teacher_id = sum(!is.na(TEACHER_ID_staff)),
+    pct_matched_teacher_id = round(100 * n_matched_teacher_id / n_total, 1)
+  )
+
+qc_staff_p1_overall
+```
+
+```{r}
+qc_staff_p1_by_section <- stepS1_p1 %>%
+  group_by(study_section) %>%
+  summarise(
+    n_total = n(),
+    n_matched_teacher_id = sum(!is.na(TEACHER_ID_staff)),
+    pct_matched_teacher_id = round(100 * n_matched_teacher_id / n_total, 1),
+    .groups = "drop"
+  ) %>%
+  arrange(desc(pct_matched_teacher_id))
+
+qc_staff_p1_by_section
+```
+
+```{r}
+unmatched_p1_sample <- stepS1_p1 %>%
+  filter(is.na(TEACHER_ID_staff)) %>%
+  select(study_section, teacher_id, work_email_norm, work_email_survey_norm,
+         district_id_final, school_id_final, first_name, last_name) %>%
+  head(30)
+
+unmatched_p1_sample
+```
+
+```{r}
+# overall
+qc_p1_overall <- stepS1_p1 %>%
+  summarise(
+    n_total = n(),
+    n_matched_staff = sum(!is.na(TEACHER_ID_staff)),
+    pct_matched_staff = round(100 * n_matched_staff / n_total, 1)
+  )
+qc_p1_overall
+
+# by section
+qc_p1_by_section <- stepS1_p1 %>%
+  group_by(study_section) %>%
+  summarise(
+    n_total = n(),
+    n_matched_staff = sum(!is.na(TEACHER_ID_staff)),
+    pct_matched_staff = round(100 * n_matched_staff / n_total, 1),
+    .groups = "drop"
+  ) %>%
+  arrange(desc(pct_matched_staff))
+
+qc_p1_by_section
+```
+
+```{r}
+stepS1_p1_keyed <- stepS1_p1 %>%
+  mutate(
+    district_id_final_num = suppressWarnings(as.integer(district_id_final)),
+    school_id_final_num   = suppressWarnings(as.integer(school_id_final)),
+    first_name_norm = norm_name(first_name),
+    last_name_norm  = norm_name(last_name)
+  )
+```
+
+```{r}
+# (A) 未匹配集合：准备做 name join
+unmatched_p1 <- stepS1_p1_keyed %>%
+  filter(is.na(TEACHER_ID_staff)) %>%
+  filter(
+    !is.na(district_id_final_num), !is.na(school_id_final_num),
+    !is.na(first_name_norm), !is.na(last_name_norm)
+  )
+# (B) name + district/school join
+
+unmatched_p1_joined <- unmatched_p1 %>%
+  left_join(
+    staff_name_1to1 %>%
+      rename(TEACHER_ID_staff_p3 = TEACHER_ID_staff),   # 关键：提前改名，避免 .x/.y
+    by = c(
+      "district_id_final_num" = "district_service_num",
+      "school_id_final_num"   = "school_service_num",
+      "first_name_norm"       = "first_name_norm",
+      "last_name_norm"        = "last_name_norm"
+    )
+  )
+
+```
+
+```{r}
+stepS1_p3 <- stepS1_p1_keyed %>%
+  left_join(
+    unmatched_p1_joined %>%
+      select(row_id, TEACHER_ID_staff_p3 = TEACHER_ID_staff),
+    by = "row_id"
+  ) %>%
+  mutate(
+    TEACHER_ID_staff = coalesce(TEACHER_ID_staff, TEACHER_ID_staff_p3),
+    staff_match_method = case_when(
+      !is.na(TEACHER_ID_staff) & staff_match_method == "work_email" ~ "work_email",
+      is.na(staff_match_method) & !is.na(TEACHER_ID_staff_p3)       ~ "name_dist_sch",
+      TRUE                                                          ~ staff_match_method
+    )
+  ) %>%
+  select(-TEACHER_ID_staff_p3)
+```
+
+QC
+
+```{r}
+qc_staff_overall <- stepS1_p3 %>%
+  summarise(
+    n_total = n(),
+    n_matched_staff = sum(!is.na(TEACHER_ID_staff)),
+    pct_matched_staff = round(100 * n_matched_staff / n_total, 1)
+  )
+
+qc_staff_overall
+```
+
+```{r}
+qc_staff_by_section <- stepS1_p3 %>%
+  group_by(study_section) %>%
+  summarise(
+    n_total = n(),
+    n_matched_staff = sum(!is.na(TEACHER_ID_staff)),
+    pct_matched_staff = round(100 * n_matched_staff / n_total, 1),
+    .groups = "drop"
+  ) %>%
+  arrange(desc(pct_matched_staff))
+
+qc_staff_by_section
+```
+
+\
+
+```{r}
+n_unmatched_p1 <- stepS1_p1_keyed %>%
+  filter(is.na(TEACHER_ID_staff)) %>%
+  nrow()
+
+n_eligible_p3 <- stepS1_p1_keyed %>%
+  filter(is.na(TEACHER_ID_staff)) %>%
+  filter(
+    !is.na(district_id_final_num), !is.na(school_id_final_num),
+    !is.na(first_name_norm), !is.na(last_name_norm)
+  ) %>%
+  nrow()
+
+c(n_unmatched_p1 = n_unmatched_p1, n_eligible_p3 = n_eligible_p3)
+```
+
+```{r}
+# Pass3 右表匹配成功的条数
+unmatched_p1_joined %>%
+  summarise(
+    n_input = n(),
+    n_matched_p3 = sum(!is.na(TEACHER_ID_staff_p3)),
+    pct_matched_p3 = round(100 * mean(!is.na(TEACHER_ID_staff_p3)), 1)
+  )
+```
+
+```{r}
+# Pass1 后匹配率
+p1_rate <- stepS1_p1 %>%
+  summarise(rate = mean(!is.na(TEACHER_ID_staff))) %>%
+  pull(rate)
+
+# Pass3 后匹配率
+p3_rate <- stepS1_p3 %>%
+  summarise(rate = mean(!is.na(TEACHER_ID_staff))) %>%
+  pull(rate)
+
+c(p1 = p1_rate, p3 = p3_rate, lift = p3_rate - p1_rate)
+```
+
+\
+
+```{r}
+sum(!is.na(unmatched_p1_joined$TEACHER_ID_staff_p3))
+```
+
+```{r}
+sum(!is.na(stepS1_p3$TEACHER_ID_staff))
+```
+
+```{r}
+sum(!is.na(stepS1_p1$TEACHER_ID_staff))
+```
+
+```{r}
+stepS1_p3 %>%
+  filter(staff_match_method == "name_dist_sch") %>%
+  nrow()
+```
+
+```{r}
+stepS1_p3 <- stepS1_p1_keyed %>%
+  left_join(
+    unmatched_p1_joined %>%
+      filter(!is.na(TEACHER_ID_staff_p3)) %>%
+      select(row_id, TEACHER_ID_staff_p3),
+    by = "row_id"
+  ) %>%
+  mutate(
+    TEACHER_ID_staff = if_else(
+      is.na(TEACHER_ID_staff),
+      TEACHER_ID_staff_p3,
+      TEACHER_ID_staff
+    ),
+    staff_match_method = case_when(
+      !is.na(TEACHER_ID_staff) & staff_match_method == "work_email" ~ "work_email",
+      is.na(staff_match_method) & !is.na(TEACHER_ID_staff_p3) ~ "name_dist_sch",
+      TRUE ~ staff_match_method
+    )
+  )
+```
+
+```{r}
+mean(!is.na(stepS1_p3$TEACHER_ID_staff))
+```
+
+```{r}
+sum(!is.na(stepS1_p3$TEACHER_ID_staff))
+```
+
+```{r}
+staff_unmatched <- stepS1_p3 %>%
+  filter(is.na(TEACHER_ID_staff))
+```
+
+```{r}
+write.csv(
+  staff_unmatched,
+  "staff_unmatched_for_manual_review.csv",
+  row.names = FALSE
+)
+```
+
+step2： get student Id
+
+```{r}
+# ============================================================
+# STEP 2 (LEAN) — for current database
+# Goals:
+#   1) Keep ALL matched teachers (regardless of course)
+#   2) Flag ELA/non-ELA based on Teacher_Course + course name dictionary
+#   3) Create student-link subset (rows with FLEID) for PM linkage
+# Outputs (NEW objects):
+#   course_filtered_s2
+#   Teacher_Course_s2_clean_s2
+#   stepS2_joined_all_s2            (teacher-course level)
+#   teacher_course_flags_s2         (teacher-level flags)
+#   after_step_S2_teacher_s2        (teacher-level base + flags)
+#   after_step_S2_link_s2           (rows with FLEID, for PM linkage)
+#   qc_s2_teacher_flags_s2          (simple QC)
+# ============================================================
+
+library(rio)
+
+# -------------------------
+# S2.0) Build target course list (ELA/Reading)
+# -------------------------
+course_names_s2 <- rio::import(
+  "C:/Users/Xurui/Desktop/state data raw-files/DOE data (raw files)/2024-25 School Year/CourseIdAndName2425.xlsx"
+) %>%
+  rename_with(~ toupper(trimws(.x))) %>%
+  mutate(COURSE = as.character(COURSE))
+
+target_courses_kw_s2 <- c(
+  "LANGUAGE ARTS",
+  "ENGLISH LANGUAGE",
+  "ENGLISH FOR SPEAKERS OF OTHER LANGUAGE",
+  "LANGUAGE & LITERATURE",
+  "LANGUAGE AND LITERATURE",
+  "BASIC SKILLS IN READING",
+  "FUNCTIONAL READING",
+  "INTENSIVE READING"
+)
+
+course_filtered_s2 <- course_names_s2 %>%
+  filter(str_detect(toupper(`COURSE NAME`), paste(target_courses_kw_s2, collapse = "|"))) %>%
+  distinct(COURSE)
+
+# -------------------------
+# S2.1) Teacher_Course clean (keep ALL rows; add flags)
+# -------------------------
+Teacher_Course_s2_clean_s2 <- Teacher_Course_s2 %>%
+  mutate(
+    TEACHER_ID = as.character(TEACHER_ID),
+    COURSE     = as.character(COURSE),
+    is_target_course_tc = COURSE %in% course_filtered_s2$COURSE,
+    has_fleid_tc = !is.na(FLEID) & as.character(FLEID) != ""
+  )
+```
+
+```{r}
+Teacher_Course_all_for_join_s2 <- Teacher_Course_s2_clean_s2 %>%
+  rename_with(~ paste0(.x, "_tc"), .cols = -TEACHER_ID)
+```
+
+```{r}
+# -------------------------
+# S2.2) Start point: matched teachers after Step1
+# IMPORTANT: 这里用你当前“已匹配 staff 的老师表”
+# -------------------------
+before_step_S2_s2 <- stepS1_p3  # ← 你已有的对象名
+
+# teacher-course join (row expansion is expected)
+stepS2_joined_all_s2 <- before_step_S2_s2 %>%
+  mutate(TEACHER_ID_staff_chr = as.character(TEACHER_ID_staff)) %>%
+  left_join(
+    Teacher_Course_all_for_join_s2,
+    by = c("TEACHER_ID_staff_chr" = "TEACHER_ID")
+  )
+
+
+```
+
+```{r}
+# -------------------------
+# S2.3) Teacher-level flags (one row per teacher)
+# 推荐：只按 TEACHER_ID_staff 聚合（避免 email 不稳定）
+# -------------------------
+teacher_course_flags_s2 <- stepS2_joined_all_s2 %>%
+  group_by(TEACHER_ID_staff) %>%
+  summarise(
+    has_any_course_record = any(!is.na(COURSE_tc)),
+    is_ela_teacher        = any(is_target_course_tc_tc == TRUE, na.rm = TRUE),
+    has_any_fleid         = any(has_fleid_tc_tc == TRUE, na.rm = TRUE),
+    has_ela_fleid         = any(is_target_course_tc_tc == TRUE & has_fleid_tc_tc == TRUE, na.rm = TRUE),
+    .groups = "drop"
+  )
+```
+
+```{r}
+
+after_step_S2_teacher_s2 <- before_step_S2_s2 %>%
+  mutate(TEACHER_ID_staff = as.character(TEACHER_ID_staff)) %>%
+  left_join(teacher_course_flags_s2, by = "TEACHER_ID_staff") %>%
+  mutate(
+    has_any_course_record = coalesce(has_any_course_record, FALSE),
+    is_ela_teacher        = coalesce(is_ela_teacher, FALSE),
+    has_any_fleid         = coalesce(has_any_fleid, FALSE),
+    has_ela_fleid         = coalesce(has_ela_fleid, FALSE),
+    non_ela_flag          = !is_ela_teacher
+  )
+```
+
+```{r}
+qc_s2_teacher_flags_s2 <- after_step_S2_teacher_s2 %>%
+  summarise(
+    n_teachers_total = n_distinct(TEACHER_ID_staff),
+    pct_has_any_course_record = round(100 * mean(has_any_course_record), 1),
+    pct_is_ela_teacher        = round(100 * mean(is_ela_teacher), 1),
+    pct_has_any_fleid         = round(100 * mean(has_any_fleid), 1),
+    pct_has_ela_fleid         = round(100 * mean(has_ela_fleid), 1)
+  )
+
+qc_s2_teacher_flags_s2
+```
+
+```{r}
+stepS2_joined_all_s2 %>%
+  summarise(
+    n_course_nonmiss = sum(!is.na(COURSE_tc)),
+    n_target_true    = sum(is_target_course_tc_tc == TRUE, na.rm = TRUE),
+    n_fleid_true     = sum(has_fleid_tc_tc == TRUE, na.rm = TRUE),
+    n_target_and_fleid = sum(is_target_course_tc_tc == TRUE & has_fleid_tc_tc == TRUE, na.rm = TRUE)
+  )
+```
+
+```{r}
+names(stepS2_joined_all_s2)
+```
+
+```{r}
+# 从 staff_base 做一个一对一表：同一个 (dist, school, first, last) 只保留一条
+staff_name_full_1to1 <- staff_base %>%
+  filter(
+    !is.na(district_service_num), !is.na(school_service_num),
+    !is.na(first_name_norm), !is.na(last_name_norm)
+  ) %>%
+  group_by(district_service_num, school_service_num, first_name_norm, last_name_norm) %>%
+  summarise(across(everything(), dplyr::first), .groups = "drop")
+
+# 给右表除 join keys 外全部加后缀 _p3，避免和现有 *_staff 撞名
+staff_name_full_1to1_p3 <- staff_name_full_1to1 %>%
+  rename_with(
+    ~ paste0(.x, "_p3"),
+    .cols = -c(district_service_num, school_service_num, first_name_norm, last_name_norm)
+  )
+```
+
+```{r}
+stepS2_joined_all_s2_p3staff <- stepS2_joined_all_s2 %>%
+  left_join(
+    staff_name_full_1to1_p3,
+    by = c(
+      "district_id_final_num" = "district_service_num",
+      "school_id_final_num"   = "school_service_num",
+      "first_name_norm"       = "first_name_norm",
+      "last_name_norm"        = "last_name_norm"
+    )
+  )
+```
+
+```{r}
+# 找到所有 staff 字段（*_staff）
+staff_cols <- names(stepS2_joined_all_s2_p3staff) %>%
+  .[stringr::str_ends(., "_staff")]
+
+# 对每一个 *_staff，找对应的 *_p3
+for (c_staff in staff_cols) {
+  base <- stringr::str_replace(c_staff, "_staff$", "")
+  c_p3 <- paste0(base, "_p3")
+  
+  if (c_p3 %in% names(stepS2_joined_all_s2_p3staff)) {
+    stepS2_joined_all_s2_p3staff[[c_staff]] <-
+      dplyr::coalesce(stepS2_joined_all_s2_p3staff[[c_staff]],
+                     stepS2_joined_all_s2_p3staff[[c_p3]])
+  }
+}
+```
+
+```{r}
+stepS2_joined_all_s2_final <- stepS2_joined_all_s2_p3staff %>%
+  select(-ends_with("_p3"))
+```
+
+```{r}
+write.csv(stepS2_joined_all_s2_final,
+          "main_treatment_withteahcerandstudentsinfo.csv")
+```
+
+note: 关于staffp1 和p3 需要优化

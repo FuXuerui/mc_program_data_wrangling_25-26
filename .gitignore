@@ -1,0 +1,25 @@
+# R files
+.Rhistory
+.RData
+.Ruserdata
+.RDataTmp
+
+# RStudio
+.Rproj.user/
+
+# Quarto
+.quarto/
+*_files/
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Large data files
+*.csv
+*.xlsx
+*.xls
+
+# temporary
+*.log
+*.tmp
