@@ -152,14 +152,6 @@ msid <- MSID %>%
   )
 ```
 
-```{r}
-names(treatment_new)
-```
-
-```{r}
-names(msid)
-```
-
 merge
 
 ```{r}
