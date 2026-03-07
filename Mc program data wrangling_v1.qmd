@@ -15,22 +15,17 @@ library(purrr)
 library(stringdist)
 ```
 
-## Importing dataset
+## Importing dataset 
 
 ```{r}
-treatment <- read_excel("RandomAssignment_FullSample.xlsx")
+treatment <- read_excel("RandomAssignment_FullSample.xlsx", sheet = "Randomly Assigned")
+```
+
+```{r}
 Teacher_Course_s2 <- read_csv("teacher_course.csv")
 MSID <- read_csv("Msid.csv")
 Staff_s2 <- read_csv("staff.csv")
 county_suffixes <- read.csv("C:/Users/Xurui/Desktop/data_review/FL_county_email_suffixes(FL_county_email_suffixes).csv")
-```
-
-```{r}
-treatment <- read_excel("RandomAssignment_FullSample.xlsx", sheet = "Randomly Assigned")
-
-
-names(treatment)
-
 ```
 
 ```{r}
